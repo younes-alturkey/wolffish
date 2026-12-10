@@ -1,3 +1,4 @@
+import '@lib/react-dev-timing/reactDevTiming'
 import '@lib/i18n'
 import './assets/main.css'
 

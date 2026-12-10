@@ -247,6 +247,7 @@ import {
   type ViewerTreeNode
 } from '@main/viewer'
 import { wlog } from '@main/workspace/logger'
+import { sendToAllWindows, sendToRenderer } from '@main/renderer-send/rendererSend'
 import {
   bundledCapabilityNames,
   ensureWorkspace,
@@ -2326,7 +2327,7 @@ browserTabs.setHandlers({
   onClosed: (tabId, reason) => broadcast('browser:closed', { tabId, reason }),
   onFrame: (frame) => {
     const win = mainBrowserWindow()
-    if (win && !win.isDestroyed()) win.webContents.send('browser:frame', frame)
+    if (win && !win.isDestroyed()) sendToRenderer(win.webContents, 'browser:frame', frame)
     // A browser card open in the Web UI sees the same frames; the server
     // drops them on the floor when no browser is connected.
     webServer.pushBroadcast('browser:frame', frame)
@@ -2679,7 +2680,7 @@ function showTrayPopup(bounds: Electron.Rectangle): void {
   y = Math.min(Math.max(y, area.y), area.y + area.height - TRAY_POPUP_HEIGHT)
   popup.setBounds({ x, y, width: TRAY_POPUP_WIDTH, height: TRAY_POPUP_HEIGHT })
 
-  const sendState = (): void => popup.webContents.send('tray-menu:render', state)
+  const sendState = (): void => sendToRenderer(popup.webContents, 'tray-menu:render', state)
   if (popup.webContents.isLoading()) popup.webContents.once('did-finish-load', sendState)
   else sendState()
 
@@ -2869,6 +2870,20 @@ function createWindow(): BrowserWindow {
     if (process.platform === 'darwin') app.dock?.hide()
   })
 
+  // A dead renderer leaves a blank window over a main process that is still
+  // running the turn. Reload brings the UI back onto the live run; the cap
+  // stops a page that crashes on load from reloading forever.
+  const recentCrashes: number[] = []
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    wlog.error('[renderer]', `render process gone: ${details.reason} (exit ${details.exitCode})`)
+    if (details.reason === 'clean-exit' || isShuttingDown || quitInProgress) return
+    const now = Date.now()
+    while (recentCrashes.length && now - recentCrashes[0] > 60_000) recentCrashes.shift()
+    recentCrashes.push(now)
+    if (recentCrashes.length > 3 || mainWindow.isDestroyed()) return
+    mainWindow.webContents.reload()
+  })
+
   mainWindow.webContents.setWindowOpenHandler((details) => {
     shell.openExternal(details.url)
     return { action: 'deny' }
@@ -2909,7 +2924,7 @@ function createWindow(): BrowserWindow {
   // page doesn't preventDefault; the renderer decides whether to surface a menu.
   mainWindow.webContents.on('context-menu', (_event, params) => {
     if (mainWindow.isDestroyed()) return
-    mainWindow.webContents.send('spellcheck:contextMenu', {
+    sendToRenderer(mainWindow.webContents, 'spellcheck:contextMenu', {
       isEditable: params.isEditable,
       misspelledWord: params.misspelledWord,
       dictionarySuggestions: params.dictionarySuggestions
@@ -2927,9 +2942,7 @@ function createWindow(): BrowserWindow {
 
 function broadcastThemeUpdate(): void {
   const state = currentThemeState()
-  for (const w of BrowserWindow.getAllWindows()) {
-    w.webContents.send('theme:updated', state)
-  }
+  sendToAllWindows('theme:updated', state)
   webServer.pushBroadcast('theme:updated', state)
 }
 
@@ -3134,9 +3147,7 @@ function buildCliSnapshot(): Promise<Record<string, unknown>> {
 let mobileConfigPushTimer: ReturnType<typeof setTimeout> | null = null
 
 function broadcast<T>(channel: string, payload: T): void {
-  for (const w of BrowserWindow.getAllWindows()) {
-    w.webContents.send(channel, payload)
-  }
+  sendToAllWindows(channel, payload)
   // Third audience, same signal, same reason: an attached terminal is another
   // open surface, and a setting saved from the app (or the phone, or a
   // channel command) has to land there too. Hooking the chokepoint is what
@@ -3542,9 +3553,7 @@ app.whenReady().then(async () => {
   {
     const extCfg = cfg?.browserExtension ?? { port: 23151 }
     extensionServer.setStatusChangeHandler((status) => {
-      for (const w of BrowserWindow.getAllWindows()) {
-        w.webContents.send('extension:statusChange', status)
-      }
+      sendToAllWindows('extension:statusChange', status)
       webServer.pushBroadcast('extension:statusChange', status)
     })
     void extensionServer
@@ -4255,9 +4264,7 @@ app.whenReady().then(async () => {
   // navigates away — in any window — keeps tracking the running install and
   // learns of completion. Paired with google:getSetupState for mount recovery.
   const broadcastGoogleSetupState = (payload: GoogleSetupState): void => {
-    for (const w of BrowserWindow.getAllWindows()) {
-      w.webContents.send('google:setupState', payload)
-    }
+    sendToAllWindows('google:setupState', payload)
     webServer.pushBroadcast('google:setupState', payload)
   }
   handle('google:getSetupState', (): GoogleSetupState => googleService.getSetupState())
@@ -4507,9 +4514,7 @@ app.whenReady().then(async () => {
   // a non-initiating panel also stops showing "Installing" (idempotent duplicate
   // on the success path, which already emits its own 'done').
   const broadcastEngineProgress = (channel: string, payload: EngineInstallProgress): void => {
-    for (const w of BrowserWindow.getAllWindows()) {
-      w.webContents.send(channel, payload)
-    }
+    sendToAllWindows(channel, payload)
     webServer.pushBroadcast(channel, payload)
   }
   // One install path per engine, shared by the panel's button (the IPC handlers
@@ -6568,7 +6573,14 @@ app.whenReady().then(async () => {
         projectId?: string | null
         planMode?: boolean
       }
-    ) => electronChannel.send(e.sender, payload)
+    ) =>
+      electronChannel.send(
+        {
+          send: (channel, body) => sendToRenderer(e.sender, channel, body),
+          isDestroyed: () => e.sender.isDestroyed()
+        },
+        payload
+      )
   )
 
   // Mid-turn messages: the inbox is keyed by conversation, so a window

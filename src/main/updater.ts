@@ -1,7 +1,8 @@
 import { is } from '@electron-toolkit/utils'
 import { wlog } from '@main/workspace/logger'
 import { patchConfig, readConfig } from '@main/workspace/workspace'
-import { app, BrowserWindow, shell } from 'electron'
+import { app, shell } from 'electron'
+import { sendToAllWindows } from '@main/renderer-send/rendererSend'
 import { handle } from '@main/ipc-registry'
 import { autoUpdater, type UpdateDownloadedEvent, type UpdateInfo } from 'electron-updater'
 import { createHash } from 'node:crypto'
@@ -196,9 +197,7 @@ export function setUpdaterBroadcastSink(sink: (channel: string, payload: unknown
 }
 
 function broadcast<T>(channel: string, payload: T): void {
-  for (const w of BrowserWindow.getAllWindows()) {
-    w.webContents.send(channel, payload)
-  }
+  sendToAllWindows(channel, payload)
   extraSink?.(channel, payload)
 }
 
